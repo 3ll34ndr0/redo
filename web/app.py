@@ -16,9 +16,11 @@ import observability as obs
 import access
 import fixes
 import footer
+import guestbook
 import stt
 from reports import DECISIONS, OLD_PROBLEMS, PROBLEMS, ReportStore
 from search import Index
+from song_requests import SongRequests, clean, song_key
 
 app = Flask(__name__)
 
@@ -61,6 +63,9 @@ MAX_FFMPEG = 2                        # clips cut at the same time; more request
 SITE_URL = os.getenv("SITE_URL", "").rstrip("/")
 # The mic button (stt.py): a few seconds of speech, Opus/AAC at the browser's bitrate, is ~100 kB.
 MAX_RECORDING_BYTES = 1024 * 1024
+# The guestbook (guestbook.py): voice messages up to a minute (the page stops there), ~250 kB in Opus
+MAX_MESSAGE_S = 60
+MAX_MESSAGE_BYTES = 2 * 1024 * 1024
 
 footer_phrases = footer.Phrases()
 
@@ -215,6 +220,22 @@ except sqlite3.Error as e:
     obs.log("reports_unavailable", level="error", path=REPORTS_DB, error=repr(e))
 
 
+# Songs visitors ask for: same file, own table. Without it the page doesn't offer the form.
+try:
+    song_requests = SongRequests(REPORTS_DB)
+except sqlite3.Error as e:
+    song_requests = None
+    obs.log("song_requests_unavailable", level="error", path=REPORTS_DB, error=repr(e))
+
+
+# The guestbook: same file, own tables. Without it the page doesn't show the section.
+try:
+    guestbook_store = guestbook.Guestbook(REPORTS_DB)
+except sqlite3.Error as e:
+    guestbook_store = None
+    obs.log("guestbook_unavailable", level="error", path=REPORTS_DB, error=repr(e))
+
+
 # Load the search index now, while the pod starts (the startup probe waits for it), so
 # /healthz and the first search don't pay for it: ~1 s with the pod's CPU limit.
 try:
@@ -239,7 +260,26 @@ def static_url(filename):
 @app.context_processor
 def site_url():
     return {'site_url': SITE_URL or request.url_root.rstrip("/"), 'voice_search': stt.enabled(),
-            'footer_phrase': footer_phrases.pick()}
+            'footer_phrase': footer_phrases.pick(),
+            'guestbook_voice': guestbook_store is not None and stt.enabled(guestbook.key_env())}
+
+
+MONTHS = "ene feb mar abr may jun jul ago sep oct nov dic".split()
+
+
+@app.template_global()
+def guestbook_messages():
+    """The approved guestbook messages, oldest first, with a short date ('26 nov'); None: no guestbook."""
+    if guestbook_store is None:
+        return None
+    try:
+        rows = guestbook_store.shown()
+    except sqlite3.Error as e:
+        obs.log("guestbook_unavailable", level="error", error=repr(e))
+        return []
+    for r in rows:
+        r['date'] = f"{int(r['created_at'][8:10])} {MONTHS[int(r['created_at'][5:7]) - 1]}"
+    return rows
 
 
 @app.route('/')
@@ -293,7 +333,8 @@ def search():
     obs.SEARCH_SECONDS.observe(seconds)
     obs.log("search", query=user_query[:200], results=len(results), outcome=outcome,
             top_song=hits[0].song if hits else None, duration_ms=round(seconds * 1000, 1))
-    return render_template('index.html', query=user_query, results=results, exact=exact, searched=True)
+    return render_template('index.html', query=user_query, results=results, exact=exact, searched=True,
+                           can_request=bool(user_query) and not exact and song_requests is not None)
 
 
 @app.route('/suggest')
@@ -312,14 +353,7 @@ def transcribe():
         abort(404)
     if not stt.enabled():
         return jsonify(error="no_credit"), 503
-    if (request.content_length or 0) > MAX_RECORDING_BYTES + 4096:     # before reading it
-        abort(413)
-    audio = request.files.get('audio')
-    if audio is None or not (audio.mimetype or '').startswith('audio/'):
-        abort(400, "audio file expected")
-    data = audio.read(MAX_RECORDING_BYTES + 1)
-    if not data or len(data) > MAX_RECORDING_BYTES:
-        abort(413 if data else 400)
+    audio, data = recording(MAX_RECORDING_BYTES)
     t0 = time.perf_counter()
     try:
         with obs.tracer.start_as_current_span("stt"):
@@ -336,6 +370,107 @@ def transcribe():
     obs.log("transcribe", outcome=outcome, text=text[:200], bytes=len(data),
             duration_ms=round((time.perf_counter() - t0) * 1000))
     return jsonify(text=text[:200])
+
+
+def recording(max_bytes):
+    """The uploaded recording (multipart field "audio"): (FileStorage, bytes), or abort 400/413."""
+    if (request.content_length or 0) > max_bytes + 4096:     # before reading it
+        abort(413)
+    audio = request.files.get('audio')
+    if audio is None or not (audio.mimetype or '').startswith('audio/'):
+        abort(400, "audio file expected")
+    data = audio.read(max_bytes + 1)
+    if not data or len(data) > max_bytes:
+        abort(413 if data else 400)
+    return audio, data
+
+
+def from_our_page():
+    """A form post (multipart) from our own page: when the browser says where it comes from, this
+    host (another site's form can post multipart without asking, unlike JSON: see same_origin)."""
+    origin = request.headers.get('Origin')
+    if origin and urllib.parse.urlsplit(origin).netloc != request.host:
+        return False
+    return request.headers.get('Sec-Fetch-Site', 'same-origin') in ('same-origin', 'none')
+
+
+@app.route('/guestbook', methods=['POST'])
+@limiter.limit("3/minute;10/day")
+# each message is a paid transcription and a recording on the reports' small volume (holds with faked IP headers)
+@limiter.shared_limit("100/day", scope="all-guestbook", key_func=lambda: "all")
+def guestbook_message():
+    """A voice message for the guestbook (multipart "audio", optional "seconds"): transcribed and stored
+    pending → 201 {"id", "text"}; nothing heard → 200 {"text": ""}, not stored."""
+    if guestbook_store is None or not stt.configured(guestbook.key_env()):
+        abort(404)
+    if not from_our_page():
+        abort(403)
+    if not stt.enabled(guestbook.key_env()):
+        return jsonify(error="no_credit"), 503
+    audio, data = recording(MAX_MESSAGE_BYTES)
+    try:
+        seconds = round(min(max(float(request.form.get('seconds', '')), 0), MAX_MESSAGE_S + 5), 1)
+    except ValueError:
+        seconds = None
+    t0 = time.perf_counter()
+    try:
+        with obs.tracer.start_as_current_span("stt"):
+            text = stt.transcribe(data, audio.filename or 'mensaje', audio.mimetype, key_env=guestbook.key_env())
+    except stt.Unavailable as e:
+        outcome = 'no_credit' if isinstance(e, stt.NoCredit) else 'failed'
+        obs.GUESTBOOK_MESSAGES.labels(outcome).inc()
+        obs.log("guestbook_message", level="error", outcome=outcome, error=str(e), bytes=len(data))
+        return (jsonify(error="no_credit"), 503) if outcome == 'no_credit' else (jsonify(error="unavailable"), 502)
+    text = guestbook.clean(text, guestbook.MAX_TEXT)
+    duration_ms = round((time.perf_counter() - t0) * 1000)
+    if not text:
+        obs.GUESTBOOK_MESSAGES.labels('empty').inc()
+        obs.log("guestbook_message", outcome='empty', bytes=len(data), seconds=seconds, duration_ms=duration_ms)
+        return jsonify(text="")
+    message_id = guestbook_store.add(text, seconds, data, audio.mimetype)
+    obs.GUESTBOOK_MESSAGES.labels('stored').inc()
+    obs.log("guestbook_message", outcome='stored', id=message_id, text=text[:200], bytes=len(data), seconds=seconds,
+            duration_ms=duration_ms)
+    return jsonify(id=message_id, text=text), 201
+
+
+@app.route('/guestbook/text', methods=['POST'])
+@limiter.limit("2/minute;5/day")
+# written text costs nothing to send, so fewer than voice; it all waits in quarantine for a person
+@limiter.shared_limit("50/day", scope="all-guestbook-text", key_func=lambda: "all")
+def guestbook_text():
+    """The fallback when the voice can't be used: a written message, JSON {"text", "website"}.
+    Untrusted: kept exactly as typed in QUARANTINE (guestbook.quarantine), never shown on the page until
+    an admin publishes it from /admin/messages → 202 {"status": "quarantined"}. "website" is a field
+    people never see: a bot that fills it gets the same answer and nothing is kept."""
+    if guestbook_store is None:
+        abort(404)
+    if (request.content_length or 0) > 8192:
+        abort(413)
+    if not same_origin():               # JSON only: another site's form can't send it
+        abort(403)
+    data = request.get_json(silent=True)
+    raw = data.get('text') if isinstance(data, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        abort(400, "text expected")
+    if len(raw) > guestbook.MAX_WRITTEN:
+        abort(413)
+    if data.get('website'):
+        obs.GUESTBOOK_WRITTEN.labels('trap').inc()
+        obs.log("guestbook_written", outcome='trap', chars=len(raw))
+        return jsonify(status="quarantined"), 202
+    kept = guestbook_store.quarantine(raw)
+    if kept is None:
+        obs.GUESTBOOK_WRITTEN.labels('full').inc()
+        obs.log("guestbook_written", level="warning", outcome='full', chars=len(raw))
+        return jsonify(error="full"), 503
+    row_id, repeated = kept
+    outcome = 'repeated' if repeated else 'quarantined'
+    obs.GUESTBOOK_WRITTEN.labels(outcome).inc()
+    # never the text itself in the logs: whatever it holds stays in the quarantine
+    obs.log("guestbook_written", outcome=outcome, id=row_id, chars=len(raw),
+            flags=guestbook_store.quarantined_one(row_id)['flags'] or None)
+    return jsonify(status="quarantined"), 202
 
 
 def prune_cache():
@@ -602,6 +737,29 @@ def report():
     return jsonify(id=report_id, provisional=provisional), 201
 
 
+@app.route('/request-song', methods=['POST'])
+@limiter.limit("5/minute;20/day")
+# Whole site (holds with faked IP headers): the requests live on the reports' small volume
+@limiter.shared_limit("300/day", scope="all-song-requests", key_func=lambda: "all")
+def request_song():
+    """A visitor asks for a song the search didn't find: {"title", "artist" (optional), "query"}."""
+    if song_requests is None:
+        abort(503)
+    if not same_origin():
+        abort(403)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, "JSON object expected")
+    title_, artist = clean(data.get('title'), 120), clean(data.get('artist'), 120)
+    if not song_key(title_, artist):
+        abort(400, "title expected")
+    query = clean(data.get('query'), 200) or None
+    request_id, new = song_requests.add(title_, artist, query)
+    obs.SONG_REQUESTS.labels('new' if new else 'repeated').inc()
+    obs.log("song_request", id=request_id, title=title_, artist=artist or None, query=query, new=new)
+    return jsonify(id=request_id), 201
+
+
 # Provisional fixes made per visitor today: {(visitor, day): n}, in memory like the rate limits
 _auto_applied = {}
 _auto_applied_lock = threading.Lock()
@@ -734,6 +892,90 @@ def admin_reports():
         rows = [r for r in rows if r['status'] in PENDING]
     return render_template('admin_reports.html', reports=[admin_report(r) for r in rows], show=show,
                            song=song, song_title=title(song) if song else None, counts=counts, admin=g.admin)
+
+
+GUESTBOOK_STATUS_LABELS = {'pending': 'Por revisar', 'approved': 'Publicado', 'hidden': 'Oculto'}
+QUARANTINE_STATUS_LABELS = {'pending': 'En cuarentena', 'published': 'Publicado', 'discarded': 'Descartado'}
+QUARANTINE_FLAG_LABELS = {'enlace': 'Tiene un enlace', 'contacto': 'Mail o teléfono', 'html': 'HTML',
+                          'código': 'Código', 'sql': 'Parece SQL', 'repetido': 'Repetido', 'invisible': 'Caracteres invisibles'}
+
+
+@app.route('/admin/messages')
+@admin_only
+def admin_messages():
+    """Guestbook messages, newest first: the ones still to review (default) or all."""
+    if guestbook_store is None:
+        abort(503)
+    show = request.args.get('show') if request.args.get('show') in ('all', 'quarantine') else 'pending'
+    rows = guestbook_store.all()
+    written = guestbook_store.quarantined()
+    counts = {'pending': sum(r['status'] == 'pending' for r in rows), 'all': len(rows),
+              'quarantine': sum(r['status'] == 'pending' for r in written)}
+    if show == 'quarantine':
+        for r in written:
+            r['status_label'] = QUARANTINE_STATUS_LABELS[r['status']]
+            r['visible'] = guestbook.visible(r['raw'])          # invisible characters written as U+…
+            r['flags'] = r['flags'].split()
+            r['published_text'] = guestbook.clean(r['raw'], guestbook.MAX_TEXT)
+        return render_template('admin_messages.html', written=written, show=show, counts=counts, admin=g.admin,
+                               flag_labels=QUARANTINE_FLAG_LABELS)
+    if show == 'pending':
+        rows = [r for r in rows if r['status'] == 'pending']
+    for r in rows:
+        r['status_label'] = GUESTBOOK_STATUS_LABELS[r['status']]
+    return render_template('admin_messages.html', messages=rows, show=show, counts=counts, admin=g.admin,
+                           audio_days=guestbook.AUDIO_KEPT_DAYS)
+
+
+@app.route('/admin/messages/<int:message_id>/audio')
+@admin_only
+def admin_message_audio(message_id):
+    """The visitor's recording (only here: never public)."""
+    found = guestbook_store.audio(message_id) if guestbook_store else None
+    if found is None:
+        abort(404)
+    media_type, data = found
+    return app.response_class(data, mimetype=media_type)
+
+
+@app.route('/admin/messages/<int:message_id>/decision', methods=['POST'])
+@admin_only
+def admin_message_decide(message_id):
+    """{"decision": "approve" (shown on the page) | "hide"}"""
+    if guestbook_store is None:
+        abort(503)
+    if not same_origin():
+        abort(403)
+    data = request.get_json(silent=True)
+    decision = data.get('decision') if isinstance(data, dict) else None
+    if decision not in guestbook.DECISIONS:
+        abort(400, "decision expected: approve or hide")
+    if not guestbook_store.decide(message_id, decision, g.admin):
+        abort(404)
+    obs.GUESTBOOK_REVIEWS.labels(decision).inc()
+    obs.log("guestbook_review", id=message_id, decision=decision)
+    status = guestbook.DECISIONS[decision]
+    return jsonify(status=status, status_label=GUESTBOOK_STATUS_LABELS[status])
+
+
+@app.route('/admin/messages/written/<int:row_id>/decision', methods=['POST'])
+@admin_only
+def admin_written_decide(row_id):
+    """A written message in quarantine: {"decision": "publish" (a cleaned copy shown on the page) | "discard"}"""
+    if guestbook_store is None:
+        abort(503)
+    if not same_origin():
+        abort(403)
+    data = request.get_json(silent=True)
+    decision = data.get('decision') if isinstance(data, dict) else None
+    if decision not in guestbook.QUARANTINE_DECISIONS:
+        abort(400, "decision expected: publish or discard")
+    status = guestbook_store.release(row_id, decision, g.admin)
+    if status is None:
+        abort(404)
+    obs.GUESTBOOK_REVIEWS.labels(decision).inc()
+    obs.log("guestbook_review", written_id=row_id, decision=decision)
+    return jsonify(status=status, status_label=QUARANTINE_STATUS_LABELS[status])
 
 
 def same_origin():

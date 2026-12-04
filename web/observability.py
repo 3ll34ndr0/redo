@@ -42,10 +42,19 @@ CLIP_REPORTS = Counter("extractos_clip_reports_total", "Clips reported as not ma
                        ["problem"])
 REPORT_REVIEWS = Counter("extractos_report_reviews_total", "Clip reports reviewed by an admin on the site (/admin), by decision",
                          ["decision"])
+SONG_REQUESTS = Counter("extractos_song_requests_total", "Songs visitors asked for: new, repeated (already open)", ["result"])
 SHARES = Counter("extractos_shares_total", "Compartir button outcomes reported by the page: shared, cancelled, failed",
                  ["result"])
 TRANSCRIPTIONS = Counter("extractos_transcriptions_total", "Mic button recordings sent to speech to text: text, empty, failed, no_credit",
                          ["outcome"])
+GUESTBOOK_MESSAGES = Counter("extractos_guestbook_messages_total",
+                             "Voice messages for the guestbook: stored, empty, failed, no_credit", ["outcome"])
+GUESTBOOK_WRITTEN = Counter("extractos_guestbook_written_total",
+                            "Written guestbook messages (the fallback without voice): quarantined, repeated (same text already waiting), trap (a bot filled the hidden field), full (quarantine full)",
+                            ["outcome"])
+GUESTBOOK_REVIEWS = Counter("extractos_guestbook_reviews_total",
+                            "Guestbook messages reviewed on /admin, by decision: approve/hide (voice), publish/discard (written, from quarantine)",
+                            ["decision"])
 CACHE_BYTES = Gauge("extractos_clip_cache_bytes", "Size of the clip cache")
 INDEX_SONGS = Gauge("extractos_index_songs", "Songs in the search index")
 INDEX_WORDS = Gauge("extractos_index_words", "Sung words in the search index")
@@ -63,6 +72,14 @@ for _result in ("shared", "cancelled", "failed"):
     SHARES.labels(_result)
 for _outcome in ("text", "empty", "failed", "no_credit"):
     TRANSCRIPTIONS.labels(_outcome)
+for _result in ("new", "repeated"):
+    SONG_REQUESTS.labels(_result)
+for _outcome in ("stored", "empty", "failed", "no_credit"):
+    GUESTBOOK_MESSAGES.labels(_outcome)
+for _outcome in ("quarantined", "repeated", "trap", "full"):
+    GUESTBOOK_WRITTEN.labels(_outcome)
+for _decision in ("approve", "hide", "publish", "discard"):
+    GUESTBOOK_REVIEWS.labels(_decision)
 for _problem in PROBLEMS:
     CLIP_REPORTS.labels(_problem)
 for _decision in DECISIONS:
