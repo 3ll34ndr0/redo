@@ -218,7 +218,7 @@
         if (e.pointerId !== pointer || !origin) return;
         const dx = e.clientX - origin.x, dy = e.clientY - origin.y;
         slide.style.transform = `translateX(${Math.max(-CANCEL_PX, Math.min(0, dx))}px)`;
-        slide.style.color = dx < -CANCEL_PX / 2 ? '#ea0038' : '';
+        slide.style.color = dx < -CANCEL_PX / 2 ? '#dc2626' : '';
         if (dx < -CANCEL_PX) {
             origin = null;
             finish('cancel');
