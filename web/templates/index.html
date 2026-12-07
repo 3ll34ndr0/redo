@@ -253,7 +253,7 @@
             {# nothing exact: the visitor can ask for the song (POST /request-song) #}
             <section class="bg-white bg-opacity-90 rounded-2xl p-6 shadow-xl" aria-labelledby="request-title">
                 <h2 id="request-title" class="text-xl font-bold text-gray-800">¿No está la canción? Pedila</h2>
-                <p class="text-sm text-gray-600 mt-1">Decinos cuál es, la buscamos y confirmás si es esa.</p>
+                <p id="request-intro" class="text-sm text-gray-600 mt-1">Decinos cuál es, la buscamos y confirmás si es esa.</p>
                 <form id="request-song" class="mt-4 space-y-3" data-query="{{ query }}">
                     <label class="block text-sm font-bold text-gray-700">Canción
                         <input type="text" name="title" required maxlength="120" autocomplete="off"
@@ -732,10 +732,18 @@
         const list = document.getElementById('request-videos'), none = document.getElementById('request-none');
         const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                  body: JSON.stringify(body) });
+        const heading = document.getElementById('request-title'), intro = document.getElementById('request-intro');
+        // Done: the whole box becomes the confirmation, brought into view (the videos it had were tall, so
+        // hiding them moves the page) and focused, so the visitor sees what happened to the request
         const finish = text => {
-            requestForm.hidden = list.hidden = none.hidden = true;
+            requestForm.hidden = list.hidden = none.hidden = intro.hidden = true;
             list.replaceChildren();                 // stops whatever is playing
+            heading.textContent = '¡Pedido anotado!';
+            status.className = 'mt-3 rounded-xl border border-green-300 bg-green-50 p-4 text-green-900';
             status.textContent = text;
+            heading.tabIndex = -1;
+            heading.closest('section').scrollIntoView({ block: 'nearest' });
+            heading.focus({ preventScroll: true });
         };
         const FAILED = { 429: 'Demasiados pedidos seguidos, probá más tarde.', 400: 'Escribí el nombre de la canción.' };
 
@@ -761,7 +769,7 @@
                 yes.disabled = true;
                 try {
                     const r = await post(`/request-song/${id}/video`, { video_id: video.id });
-                    if (r.ok) return finish('¡Gracias! Anotamos tu pedido con ese video.');
+                    if (r.ok) return finish(`¡Gracias! Anotamos tu pedido con ese video: «${video.title}».`);
                     status.textContent = FAILED[r.status] || 'No se pudo enviar. Probá de nuevo.';
                 } catch (err) {
                     status.textContent = 'No se pudo enviar. Probá de nuevo.';
