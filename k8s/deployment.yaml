@@ -79,6 +79,14 @@ spec:
                   name: unaudio-secrets
                   key: GUESTBOOK_ORCHARDRUN_API_KEY
                   optional: true
+            # Song requests: YouTube search (web/youtube.py). Same Secret; without the key requests
+            # are stored without videos to confirm.
+            - name: YOUTUBE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: unaudio-secrets
+                  key: YOUTUBE_API_KEY
+                  optional: true
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

@@ -1,14 +1,30 @@
 """Songs visitors ask for: POST /request-song, the form on the page, the store."""
 
+import io
+import json
 import os
 import sys
+import urllib.error
 
 import pytest
 
 import app as app_module
+import youtube
 from song_requests import SongRequests
 from test_app import client, metric  # noqa: F401  (client: the fixture)
 
+
+
+VIDEOS = [{"id": c * 11, "title": f"Video {c}", "channel": "Canal"} for c in "abc"]
+
+
+@pytest.fixture
+def found(monkeypatch):
+    """YouTube answers VIDEOS; returns the searches made."""
+    calls = []
+    monkeypatch.setenv("YOUTUBE_API_KEY", "test-key")
+    monkeypatch.setattr(youtube, "search", lambda text: calls.append(text) or VIDEOS)
+    return calls
 
 
 def ask(client, **body):
@@ -83,8 +99,94 @@ def test_tool_lists_and_closes(tmp_path, monkeypatch, capsys):
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
     run = lambda *a: (monkeypatch.setattr(sys, "argv", ["x", *a]), tool.main(), capsys.readouterr().out)[2]
-    assert "Uno — Banda" in run("list")
+    store.set_videos(first, [VIDEOS[0], VIDEOS[1]])
+    assert store.confirm(first, VIDEOS[1]["id"])
+    out = run("list")
+    assert "Uno — Banda" in out and "confirmed 1x  https://www.youtube.com/watch?v=bbbbbbbbbbb" in out
+    assert "aaaaaaaaaaa" not in out                       # offered, not confirmed
     assert "1 of 1 closed as published" in run("close", str(first), "--as", "published")
     assert run("list").startswith("0 requests")
     assert "[published]" in run("list", "--all")
     assert store.add("Uno", "Banda", "q")[1]              # closed: asking again is a new request
+
+
+# --- YouTube videos to confirm
+
+def test_videos_are_offered_searched_once_and_confirmed(client, found):
+    r = ask(client, title="Con Video", artist="Banda").get_json()
+    assert r["videos"] == VIDEOS and found == ["Con Video Banda"]
+    assert ask(client, title="con video", artist="banda").get_json() == r and len(found) == 1     # kept
+    confirm = lambda body, id=r["id"]: client.post(f"/request-song/{id}/video", json=body).status_code
+    assert confirm({"video_id": "bbbbbbbbbbb"}) == 204
+    assert confirm({"video_id": "zzzzzzzzzzz"}) == 404             # not one of the offered
+    assert confirm({"video_id": "bbbbbbbbbbb"}, 999999) == 404
+    for bad in ({}, {"video_id": 5}, {"video_id": "x"}, {"video_id": "../../../etc"}, []):
+        assert confirm(bad) == 400
+    assert client.post(f"/request-song/{r['id']}/video", data={"video_id": "bbbbbbbbbbb"}).status_code == 403
+
+
+def test_old_results_are_searched_again_keeping_the_confirmed(client, found):
+    id = ask(client, title="Viejo").get_json()["id"]
+    store = app_module.song_requests
+    store.confirm(id, "ccccccccccc")
+    with store._connect() as conn:
+        conn.execute("UPDATE song_request_videos SET found_at = '2020-01-01T00:00:00Z' WHERE request_id = ?", (id,))
+    assert store.videos(id) == []
+    ask(client, title="Viejo")
+    assert len(found) == 2
+    with store._connect() as conn:
+        assert conn.execute("SELECT confirmed FROM song_request_videos WHERE request_id = ? AND video_id = 'ccccccccccc'",
+                            (id,)).fetchall() == [(1,)]
+
+
+def test_request_is_stored_when_youtube_fails_or_has_no_key(client, monkeypatch):
+    monkeypatch.delenv("YOUTUBE_API_KEY", raising=False)
+    assert ask(client, title="Sin clave").get_json()["videos"] == []
+    monkeypatch.setenv("YOUTUBE_API_KEY", "test-key")
+    def fail(text):
+        raise youtube.Unavailable("HTTP 500")
+    monkeypatch.setattr(youtube, "search", fail)
+    r = ask(client, title="Caido")
+    assert r.status_code == 201 and r.get_json()["videos"] == [] and stored(r.get_json()["id"])
+
+
+@pytest.fixture
+def api(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_API_KEY", "test-key")
+    monkeypatch.setattr(youtube, "_state", {"day": None, "calls": 0, "paused_until": 0.0})
+    def answer(f):
+        seen = []
+        monkeypatch.setattr(youtube.urllib.request, "urlopen", lambda req, timeout: seen.append(req) or f())
+        return seen
+    return answer
+
+
+def test_youtube_answer(api):
+    item = lambda id, title: {"id": {"videoId": id}, "snippet": {"title": title, "channelTitle": "Tom &amp; Co"}}
+    seen = api(lambda: io.BytesIO(json.dumps({"items": [item("aaaaaaaaaaa", "It&#39;s"), item("\"><script>", "x")]}).encode()))
+    assert youtube.search("uno dos") == [{"id": "aaaaaaaaaaa", "title": "It's", "channel": "Tom & Co"}]
+    assert "q=uno+dos" in seen[0].full_url and "test-key" not in seen[0].full_url
+    assert seen[0].get_header("X-goog-api-key") == "test-key"
+
+
+def test_youtube_quota_and_daily_limit(api, monkeypatch):
+    def quota():
+        raise urllib.error.HTTPError("u", 403, "x", {}, io.BytesIO(b'{"reason": "quotaExceeded"}'))
+    seen = api(quota)
+    for _ in range(2):
+        with pytest.raises(youtube.Unavailable):
+            youtube.search("x")
+    assert len(seen) == 1                                  # paused after the quota error
+    youtube._state["paused_until"] = 0
+    seen = api(lambda: io.BytesIO(b'{"items": []}'))
+    monkeypatch.setattr(youtube, "MAX_PER_DAY", 2)         # one already made
+    assert youtube.search("x") == []
+    with pytest.raises(youtube.Unavailable, match="daily limit"):
+        youtube.search("x")
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b"{}", b'{"items": [{"id": 1}]}'])
+def test_youtube_unexpected_answers(api, body):
+    api(lambda: io.BytesIO(body))
+    with pytest.raises(youtube.Unavailable):
+        youtube.search("x")

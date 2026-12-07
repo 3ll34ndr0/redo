@@ -253,7 +253,7 @@
             {# nothing exact: the visitor can ask for the song (POST /request-song) #}
             <section class="bg-white bg-opacity-90 rounded-2xl p-6 shadow-xl" aria-labelledby="request-title">
                 <h2 id="request-title" class="text-xl font-bold text-gray-800">¿No está la canción? Pedila</h2>
-                <p class="text-sm text-gray-600 mt-1">Decinos cuál es y vemos si la podemos sumar.</p>
+                <p class="text-sm text-gray-600 mt-1">Decinos cuál es, la buscamos y confirmás si es esa.</p>
                 <form id="request-song" class="mt-4 space-y-3" data-query="{{ query }}">
                     <label class="block text-sm font-bold text-gray-700">Canción
                         <input type="text" name="title" required maxlength="120" autocomplete="off"
@@ -261,8 +261,11 @@
                     <label class="block text-sm font-bold text-gray-700">Artista o banda <span class="font-normal text-gray-500">(si sabés)</span>
                         <input type="text" name="artist" maxlength="120" autocomplete="off"
                             class="mt-1 w-full font-normal px-3 py-2 rounded-lg border border-gray-300"></label>
-                    <button type="submit" class="btn-celeste text-white font-bold px-4 py-2 rounded-xl">Pedir canción</button>
+                    <button type="submit" class="btn-celeste text-white font-bold px-4 py-2 rounded-xl">Buscar</button>
                 </form>
+                <div id="request-videos" class="mt-4 space-y-5" hidden></div>
+                <button type="button" id="request-none" hidden
+                    class="mt-4 text-sm text-gray-600 underline hover:text-gray-800">No es ninguna de estas</button>
                 <p id="request-status" class="mt-2 text-sm text-gray-700" aria-live="polite"></p>
             </section>
             {% endif %}
@@ -721,29 +724,79 @@
         });
     }
 
-    // Ask for a song the search didn't find
+    // Ask for a song the search didn't find: the server stores the request and answers with YouTube
+    // videos that may be it; the visitor plays them here and says which one it is
     const requestForm = document.getElementById('request-song');
-    if (requestForm) requestForm.addEventListener('submit', async e => {
-        e.preventDefault();
+    if (requestForm) {
         const status = document.getElementById('request-status'), button = requestForm.querySelector('button');
-        button.disabled = true;
-        status.textContent = 'Enviando…';
-        try {
-            const r = await fetch('/request-song', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ title: requestForm.elements['title'].value, artist: requestForm.elements['artist'].value,
-                                       query: requestForm.dataset.query }) });
-            if (r.ok) {
-                requestForm.hidden = true;
-                status.textContent = '¡Gracias! Anotamos tu pedido.';
-                return;
+        const list = document.getElementById('request-videos'), none = document.getElementById('request-none');
+        const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                 body: JSON.stringify(body) });
+        const finish = text => {
+            requestForm.hidden = list.hidden = none.hidden = true;
+            list.replaceChildren();                 // stops whatever is playing
+            status.textContent = text;
+        };
+        const FAILED = { 429: 'Demasiados pedidos seguidos, probá más tarde.', 400: 'Escribí el nombre de la canción.' };
+
+        const videoCard = (id, video) => {
+            const card = document.createElement('article'), frame = document.createElement('iframe');
+            const name = document.createElement('p'), channel = document.createElement('p'), yes = document.createElement('button');
+            card.className = 'request-video';
+            frame.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(video.id);
+            frame.title = video.title;
+            frame.className = 'w-full aspect-video rounded-xl';
+            frame.allow = 'encrypted-media; picture-in-picture; fullscreen';
+            frame.referrerPolicy = 'strict-origin-when-cross-origin';      // the player refuses without a referrer
+            frame.loading = 'lazy';
+            name.className = 'mt-2 font-bold text-gray-800 break-words';
+            name.textContent = video.title;
+            channel.className = 'text-xs text-gray-500';
+            channel.textContent = video.channel;
+            yes.type = 'button';
+            yes.className = 'mt-2 btn-celeste text-white text-sm font-bold px-4 py-2 rounded-xl';
+            yes.textContent = 'Es esta';
+            yes.setAttribute('aria-label', 'Es esta: ' + video.title);
+            yes.addEventListener('click', async () => {
+                yes.disabled = true;
+                try {
+                    const r = await post(`/request-song/${id}/video`, { video_id: video.id });
+                    if (r.ok) return finish('¡Gracias! Anotamos tu pedido con ese video.');
+                    status.textContent = FAILED[r.status] || 'No se pudo enviar. Probá de nuevo.';
+                } catch (err) {
+                    status.textContent = 'No se pudo enviar. Probá de nuevo.';
+                }
+                yes.disabled = false;
+            });
+            card.append(frame, name, channel, yes);
+            return card;
+        };
+
+        none.addEventListener('click', () => finish('Gracias, anotamos tu pedido igual.'));
+        requestForm.addEventListener('submit', async e => {
+            e.preventDefault();
+            button.disabled = true;
+            status.textContent = 'Buscando…';
+            list.hidden = none.hidden = true;
+            list.replaceChildren();
+            try {
+                const r = await post('/request-song', { title: requestForm.elements['title'].value,
+                    artist: requestForm.elements['artist'].value, query: requestForm.dataset.query });
+                if (r.ok) {
+                    const { id, videos } = await r.json();
+                    if (!videos.length) return finish('¡Gracias! Anotamos tu pedido.');
+                    list.append(...videos.map(v => videoCard(id, v)));
+                    list.hidden = none.hidden = false;
+                    status.textContent = '¿Es alguna de estas? Si no, cambiá los datos y buscá de nuevo.';
+                } else {
+                    status.textContent = FAILED[r.status] || 'No se pudo enviar. Probá de nuevo.';
+                }
+            } catch (err) {
+                status.textContent = 'No se pudo enviar. Probá de nuevo.';
             }
-            status.textContent = r.status === 429 ? 'Demasiados pedidos seguidos, probá más tarde.'
-                : r.status === 400 ? 'Escribí el nombre de la canción.' : 'No se pudo enviar. Probá de nuevo.';
-        } catch (err) {
-            status.textContent = 'No se pudo enviar. Probá de nuevo.';
-        }
-        button.disabled = false;
-    });
+            button.disabled = false;
+        });
+    }
     </script>
 
 </body>

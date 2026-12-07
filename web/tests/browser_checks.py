@@ -716,14 +716,41 @@ def test_admin_sets_its_own_times_on_the_waveform(page, base_url):
         report_id) == 200
 
 
-def test_ask_for_a_song_not_found(page, base_url, browser):
-    name = f"Tema Inventado {browser.browser_type.name}"
+def ask_for_song(page, base_url, name):
     page.goto(base_url + "/search?lyric=xyzzy+qwerty")
     page.get_by_label("Canción", exact=True).fill(name)
     page.get_by_label("Artista o banda").fill("Los Ejemplo")
-    page.get_by_role("button", name="Pedir canción").click()
+    page.locator("#request-song").get_by_role("button", name="Buscar").click()
+
+
+def test_ask_for_a_song_without_videos(page, base_url, browser):
+    name = f"Tema Inventado {browser.browser_type.name}"
+    ask_for_song(page, base_url, name)                  # no YOUTUBE_API_KEY here
     expect(page.locator("#request-status")).to_contain_text("Anotamos tu pedido")
     expect(page.locator("#request-song")).to_be_hidden()
     with sqlite3.connect(os.environ["REPORTS_DB"]) as conn:
         assert conn.execute("SELECT artist, query FROM song_requests WHERE title = ?", (name,)).fetchone() == \
             ("Los Ejemplo", "xyzzy qwerty")
+
+
+def test_confirm_the_video_of_a_song(page, base_url):
+    videos = [{"id": c * 11, "title": f"<b>Video {c}</b>", "channel": "Canal"} for c in "ab"]
+    sent = []
+    page.route("https://www.youtube-nocookie.com/**", lambda r: r.fulfill(body="player", content_type="text/html"))
+    page.route("**/request-song", lambda r: r.fulfill(status=201, json={"id": 7, "videos": videos}))
+    page.route("**/request-song/7/video", lambda r: (sent.append(r.request.post_data_json), r.fulfill(status=204)))
+    ask_for_song(page, base_url, "x")
+    cards = page.locator(".request-video")
+    expect(cards).to_have_count(2)
+    expect(cards.nth(1)).to_contain_text("<b>Video b</b>")                  # as text, never as HTML
+    assert cards.nth(1).locator("iframe").get_attribute("src") == "https://www.youtube-nocookie.com/embed/bbbbbbbbbbb"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    cards.nth(1).get_by_role("button").click()
+    expect(page.locator("#request-status")).to_contain_text("con ese video")
+    expect(cards).to_have_count(0)
+    assert sent == [{"video_id": "bbbbbbbbbbb"}]
+    # none of them: the request stays
+    ask_for_song(page, base_url, "x")
+    page.get_by_role("button", name="No es ninguna").click()
+    expect(page.locator("#request-status")).to_contain_text("anotamos tu pedido igual")
+    assert len(sent) == 1

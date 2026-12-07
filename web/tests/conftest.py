@@ -48,4 +48,5 @@ os.environ.update(DB_PATH=os.path.join(DATA, "redondos.db"), LIBRARY_PATH=os.pat
                   METRICS_PORT="0",
                   # /admin: tokens signed by the test key (tokens.py), not Cloudflare's
                   ACCESS_TEAM_DOMAIN=tokens.TEAM, ACCESS_AUD=tokens.AUD, ACCESS_JWKS_FILE=tokens.JWKS_FILE)
+os.environ.pop("YOUTUBE_API_KEY", None)      # tests never call YouTube
 os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)

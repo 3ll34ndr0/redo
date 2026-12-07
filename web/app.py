@@ -18,6 +18,7 @@ import fixes
 import footer
 import guestbook
 import stt
+import youtube
 from reports import DECISIONS, OLD_PROBLEMS, PROBLEMS, ReportStore
 from search import Index
 from song_requests import SongRequests, clean, song_key
@@ -742,7 +743,9 @@ def report():
 # Whole site (holds with faked IP headers): the requests live on the reports' small volume
 @limiter.shared_limit("300/day", scope="all-song-requests", key_func=lambda: "all")
 def request_song():
-    """A visitor asks for a song the search didn't find: {"title", "artist" (optional), "query"}."""
+    """A visitor asks for a song the search didn't find: {"title", "artist" (optional), "query"}.
+    The request is stored at once; the answer has the YouTube videos that may be it, to confirm one
+    (none without a key, or when YouTube doesn't answer)."""
     if song_requests is None:
         abort(503)
     if not same_origin():
@@ -757,7 +760,41 @@ def request_song():
     request_id, new = song_requests.add(title_, artist, query)
     obs.SONG_REQUESTS.labels('new' if new else 'repeated').inc()
     obs.log("song_request", id=request_id, title=title_, artist=artist or None, query=query, new=new)
-    return jsonify(id=request_id), 201
+    return jsonify(id=request_id, videos=request_videos(request_id, title_, artist)), 201
+
+
+def request_videos(request_id, title_, artist):
+    videos = song_requests.videos(request_id)
+    if videos or not youtube.configured():
+        return videos
+    try:
+        videos = youtube.search(f"{title_} {artist}".strip())
+    except youtube.Unavailable as e:
+        obs.YOUTUBE_SEARCHES.labels('failed').inc()
+        obs.log("youtube_search", level="error", id=request_id, error=str(e))
+        return []
+    song_requests.set_videos(request_id, videos)
+    obs.YOUTUBE_SEARCHES.labels('found' if videos else 'none').inc()
+    obs.log("youtube_search", id=request_id, results=len(videos))
+    return videos
+
+
+@app.route('/request-song/<int:request_id>/video', methods=['POST'])
+@limiter.limit("10/minute;40/day")
+def confirm_request_video(request_id):
+    """The visitor says which of the offered videos is the song: {"video_id"}."""
+    if song_requests is None:
+        abort(503)
+    if not same_origin():
+        abort(403)
+    data = request.get_json(silent=True)
+    video_id = data.get('video_id') if isinstance(data, dict) else None
+    if not isinstance(video_id, str) or not youtube.VIDEO_ID.fullmatch(video_id):
+        abort(400, "video_id expected")
+    if not song_requests.confirm(request_id, video_id):
+        abort(404)
+    obs.log("song_request_video", id=request_id, video_id=video_id)
+    return '', 204
 
 
 # Provisional fixes made per visitor today: {(visitor, day): n}, in memory like the rate limits
