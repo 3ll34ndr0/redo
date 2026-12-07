@@ -728,6 +728,7 @@ def test_ask_for_a_song_without_videos(page, base_url, browser):
     ask_for_song(page, base_url, name)                  # no YOUTUBE_API_KEY here
     expect(page.locator("#request-status")).to_contain_text("Anotamos tu pedido")
     expect(page.locator("#request-song")).to_be_hidden()
+    expect(page.locator("#request-title")).to_have_text("¡Pedido anotado!")
     with sqlite3.connect(os.environ["REPORTS_DB"]) as conn:
         assert conn.execute("SELECT artist, query FROM song_requests WHERE title = ?", (name,)).fetchone() == \
             ("Los Ejemplo", "xyzzy qwerty")
@@ -746,7 +747,11 @@ def test_confirm_the_video_of_a_song(page, base_url):
     assert cards.nth(1).locator("iframe").get_attribute("src") == "https://www.youtube-nocookie.com/embed/bbbbbbbbbbb"
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     cards.nth(1).get_by_role("button").click()
-    expect(page.locator("#request-status")).to_contain_text("con ese video")
+    expect(page.locator("#request-status")).to_contain_text("con ese video: «<b>Video b</b>»")   # the chosen one, as text
+    expect(page.locator("#request-title")).to_have_text("¡Pedido anotado!")
+    expect(page.locator("#request-title")).to_be_focused()
+    expect(page.locator("#request-title")).to_be_in_viewport()
+    expect(page.locator("#request-intro")).to_be_hidden()
     expect(cards).to_have_count(0)
     assert sent == [{"video_id": "bbbbbbbbbbb"}]
     # none of them: the request stays
