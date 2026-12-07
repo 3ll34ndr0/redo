@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Songs visitors asked for on the site (web/song_requests.py), most asked first.
+"""Songs visitors asked for on the site (web/song_requests.py), most asked first, with the
+YouTube videos they confirmed.
 
     tools/song_requests.py list [--all]              the open ones (--all: closed too)
     tools/song_requests.py close <id>... --as published|rejected
@@ -16,7 +17,11 @@ from reports import in_pod
 DUMP = """import json, sqlite3
 c = sqlite3.connect("file:/reports/reports.db?mode=ro", uri=True)
 c.row_factory = sqlite3.Row
-print(json.dumps([dict(r) for r in c.execute("SELECT * FROM song_requests ORDER BY times DESC, id")]))
+rows = [dict(r) for r in c.execute("SELECT * FROM song_requests ORDER BY times DESC, id")]
+for r in rows:
+    r["videos"] = [dict(v) for v in c.execute("SELECT * FROM song_request_videos WHERE request_id = ? AND confirmed > 0"
+                                              " ORDER BY confirmed DESC, position", (r["id"],))]
+print(json.dumps(rows))
 """
 CLOSE = """import json, sqlite3, time
 ids, status = json.loads(%r)
@@ -27,6 +32,11 @@ n = sum(c.execute("UPDATE song_requests SET status = ?, closed_at = ? WHERE id =
 c.commit()
 print(n)
 """
+
+
+def clean(text):
+    """YouTube titles: no control characters on the terminal."""
+    return "".join(c if c.isprintable() else " " for c in text)
 
 
 def run(script):
@@ -50,6 +60,8 @@ def main():
         for r in rows:
             print(f"#{r['id']}  {r['times']}x  {r['title']} — {r['artist'] or '(no artist)'}  [{r['status']}]"
                   f"  first {r['created_at'][:10]}, last {r['last_at'][:10]}  searched: {r['query'] or '-'}")
+            for v in r["videos"]:
+                print(f"      confirmed {v['confirmed']}x  https://www.youtube.com/watch?v={v['video_id']}  {clean(v['title'])} ({clean(v['channel'])})")
         print(f"{len(rows)} requests")
     else:
         n = int(run(CLOSE % json.dumps([args.ids, args.status])))

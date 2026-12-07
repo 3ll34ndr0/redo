@@ -10,6 +10,7 @@
 !web/access.py
 !web/stt.py
 !web/guestbook.py
+!web/youtube.py
 !web/footer.py
 !web/footer_phrases.txt
 !web/requirements.txt

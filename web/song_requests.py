@@ -2,6 +2,8 @@
 
 Kept in the same writable SQLite file as the clip reports (REPORTS_DB), in a table of its own.
 No visitor data is stored. Asking again for a song still open only raises its `times`.
+The YouTube videos the search offered (youtube.py) are kept with the request: asking again doesn't
+search again, and a visitor can only confirm one of those.
 Read and close them with tools/song_requests.py.
 """
 
@@ -26,7 +28,18 @@ CREATE TABLE IF NOT EXISTS song_requests (
     closed_at   TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS song_requests_open ON song_requests (key) WHERE status = 'open';
+CREATE TABLE IF NOT EXISTS song_request_videos (
+    request_id  INTEGER NOT NULL,
+    video_id    TEXT NOT NULL,
+    position    INTEGER NOT NULL,           -- 0 = YouTube's most probable match
+    title       TEXT NOT NULL,
+    channel     TEXT NOT NULL,
+    found_at    TEXT NOT NULL,
+    confirmed   INTEGER NOT NULL DEFAULT 0,  -- how many times a visitor said it's this one
+    PRIMARY KEY (request_id, video_id)
+);
 """
+VIDEOS_KEPT_DAYS = 30       # YouTube's rules: don't keep what its API said longer than this; then search again
 
 
 def clean(value, limit):
@@ -66,6 +79,36 @@ class SongRequests:
                     (now, now, title, artist, key, query)).lastrowid
             conn.commit()
         return request_id, row is None
+
+    def videos(self, request_id):
+        """The videos found for a request in the last VIDEOS_KEPT_DAYS, the most probable first."""
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - VIDEOS_KEPT_DAYS * 86400))
+        with closing(self._connect()) as conn:
+            return [{"id": v, "title": t, "channel": c} for v, t, c in conn.execute(
+                "SELECT video_id, title, channel FROM song_request_videos WHERE request_id = ? AND found_at >= ?"
+                " ORDER BY position", (request_id, since))]
+
+    def set_videos(self, request_id, videos):
+        """Replace a request's videos by a new search's; the confirmed ones stay."""
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self.lock, closing(self._connect()) as conn:
+            conn.execute("DELETE FROM song_request_videos WHERE request_id = ? AND confirmed = 0", (request_id,))
+            conn.executemany(
+                "INSERT INTO song_request_videos (request_id, video_id, position, title, channel, found_at)"
+                " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (request_id, video_id) DO UPDATE SET"
+                " position = excluded.position, title = excluded.title, channel = excluded.channel, found_at = excluded.found_at",
+                [(request_id, v["id"], n, v["title"], v["channel"], now) for n, v in enumerate(videos)])
+            conn.commit()
+
+    def confirm(self, request_id, video_id):
+        """A visitor says it's this video; False when it wasn't offered for that (open) request."""
+        with self.lock, closing(self._connect()) as conn:
+            n = conn.execute(
+                "UPDATE song_request_videos SET confirmed = confirmed + 1 WHERE request_id = ? AND video_id = ?"
+                " AND EXISTS (SELECT 1 FROM song_requests WHERE id = ? AND status = 'open')",
+                (request_id, video_id, request_id)).rowcount
+            conn.commit()
+            return n == 1
 
     def all(self):
         with closing(self._connect()) as conn:
