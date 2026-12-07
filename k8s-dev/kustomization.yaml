@@ -11,7 +11,7 @@ resources:
   - noindex.yaml
 images:
   - name: ghcr.io/3ll34ndr0/redo
-    newTag: b4c8c7fa0c809b96fba4a6639f28a8b09594ef08
+    newTag: 676a8d0bbe8d9859b42ba083d7d07e01a4e0823f
 patches:
   - path: ingress.yaml
   - target: {kind: Ingress, name: extractos-old-name}
