@@ -27,7 +27,7 @@ spec:
       containers:
         - name: extractos
           # The tag is rewritten by .github/workflows/deploy.yml on every build
-          image: ghcr.io/3ll34ndr0/redo:8fbec1f3798d1b8e6deaf605b1fce75a3bf14e7c
+          image: ghcr.io/3ll34ndr0/redo:d855dd49c580a32dca193a1728a366ce3fa29d99
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
