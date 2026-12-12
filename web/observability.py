@@ -43,6 +43,7 @@ CLIP_REPORTS = Counter("extractos_clip_reports_total", "Clips reported as not ma
 REPORT_REVIEWS = Counter("extractos_report_reviews_total", "Clip reports reviewed by an admin on the site (/admin), by decision",
                          ["decision"])
 SONG_REQUESTS = Counter("extractos_song_requests_total", "Songs visitors asked for: new, repeated (already open)", ["result"])
+YOUTUBE_SEARCHES = Counter("extractos_youtube_searches_total", "YouTube searches for song requests: found, none, failed", ["result"])
 SHARES = Counter("extractos_shares_total", "Compartir button outcomes reported by the page: shared, cancelled, failed",
                  ["result"])
 TRANSCRIPTIONS = Counter("extractos_transcriptions_total", "Mic button recordings sent to speech to text: text, empty, failed, no_credit",
@@ -80,6 +81,8 @@ for _outcome in ("quarantined", "repeated", "trap", "full"):
     GUESTBOOK_WRITTEN.labels(_outcome)
 for _decision in ("approve", "hide", "publish", "discard"):
     GUESTBOOK_REVIEWS.labels(_decision)
+for _result in ("found", "none", "failed"):
+    YOUTUBE_SEARCHES.labels(_result)
 for _problem in PROBLEMS:
     CLIP_REPORTS.labels(_problem)
 for _decision in DECISIONS:
